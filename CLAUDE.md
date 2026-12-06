@@ -20,13 +20,10 @@ claims were wrong ("0 crashes", "verified" milestones driven by a scripted fake 
 Build errors land in logs/last-build-errors.txt. kprintf does NOT reach ramoops (no serial=3);
 use printf/IOLog for anything you need to see.
 
-## State (2026-11-17; see docs/SETUP.md for replication, docs/USB-CONSOLE-PLAN.md stages 2-3)
+## State (2026-12-06; see docs/SETUP.md for replication, docs/USB-CONSOLE-PLAN.md stages 2-3)
 - Quad-core SMP (cpus=4); thermal thread: TSENS, throttle at 70 C, cutoff 90 C (~768 MHz at low 60s C).
 - eMMC CMD18 multi-block reads with self-test; 0 failures so far.
-- Panel: double-buffered (op2fb_double, default 1 again), SwapWait, immediate present, block downsample
-  1242x2208->1080x1920 ~6 ms, ~8 ms/present. A frame that arrives inside the 15.6 ms kick spacing is copied
-  at once into the back buffer and only the flip+kick waits (presentPending/flipAndKick, `early=` in FB PERF).
-  Surfaces in the uncached carveout: panel-sized (1080x1920) only - 1242x2208 there made the copy ~183 ms.
+- Panel: TE-synced double-buffered (`TE=1 PPdone=1`, `op2fb_double=1`, `op2_fb_kick_lock`, `100 ms` `PP0` timeout recovery), SwapWait, `op2_civac` on GPU surface unlock, block downsample 1242x2208->1080x1920 ~6 ms, ~8.1–8.5 ms/present. `OP2GPU` adds scattered-surface IOMMU remapping (`mapScattered`), and `OP2Metal`/`op2mtl` fix the `gPassLock`/`dev->lock` pass-skip flashing storm and map `MTLPixelFormat 40`/`43` (`0 failed, 0 skipped` across 171,755 draws / 10,045 presents).
 - Home = touch starting on bottom strip (centre third), consumed; sent once via OP2Buttons.
 - No synthetic input (op2_autoinput=0). op2fb_client_ui=0. Rootfs journaled, synced before deadline.
 - USB serial console (CDC-ACM, live kernel log) + root dash shell on /dev/op2usb with job control
@@ -67,8 +64,7 @@ use printf/IOLog for anything you need to see.
 - Phone tools (userland/op2tools): op2stack PID (thread backtraces, image+offset), op2net, op2url (NSURLSession),
   op2path (Network.framework path), op2js (JavaScriptCore), op2mc (restrictions), op2kill, op2reboot,
   op2inject/op2probe/op2crash (load a dylib into a running process; Safari probe; crash reports), op2tone (audio).
-- Open: partial frames while scrolling (recheck with dbl=1), logd SIGBUS/SIGSEGV loop (stack probe),
-  Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV, no RTC.
+- Open: `logd` SIGBUS/SIGSEGV loop (stack probe), Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV, no RTC.
 - 2026-11-14..16 another agent injected lib_op2_springboard/lib_op2_app_fix into SpringBoard via the
   xpcd cache, patched SpringBoard, and made the slow bilinear downsampler + 1242x2208 carveout surfaces.
   All reverted 2026-11-17 (phone: stock SpringBoard, xpcd_cache = backup/rootfs/xpcd_cache.dylib.op2shell,

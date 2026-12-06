@@ -92,6 +92,8 @@ pixel_format(uint32_t f)
    case 10:  return PIPE_FORMAT_R8_UNORM;
    case 25:  return PIPE_FORMAT_R16_FLOAT;
    case 30:  return PIPE_FORMAT_R8G8_UNORM;
+   case 40:  return PIPE_FORMAT_B5G6R5_UNORM;
+   case 43:  return PIPE_FORMAT_B5G5R5A1_UNORM;
    case 55:  return PIPE_FORMAT_R32_FLOAT;
    case 65:  return PIPE_FORMAT_R16G16_FLOAT;
    case 70:  return PIPE_FORMAT_R8G8B8A8_UNORM;
@@ -313,6 +315,7 @@ struct tcache_entry {
 };
 
 struct tcache {
+   pthread_mutex_t lock;              /* guards in-memory table, flags, and stats (never held across I/O) */
    bool off;                          /* OP2MTL_NOCACHE */
    bool checked;                      /* the round-trip self-test ran (first store of the process) */
    unsigned char salt[20];            /* this dylib's identity: a rebuilt front end never reads old entries */
@@ -698,6 +701,7 @@ now_ms(void)
 static void
 tcache_init(struct tcache *c)
 {
+   pthread_mutex_init(&c->lock, NULL);
    c->off = getenv("OP2MTL_NOCACHE") != NULL;
    struct mesa_sha1 h;
    _mesa_sha1_init(&h);
@@ -881,30 +885,72 @@ tcache_add(struct tcache *c, const unsigned char key[20], void *data, size_t siz
    return e;
 }
 
-/* the entry from memory, else from disk (and then kept in memory); NULL if neither has it */
-static struct tcache_entry *
-tcache_lookup(struct tcache *c, const unsigned char key[20], bool *from_disk)
+static void
+tcache_report_locked(struct tcache *c)
 {
+   unsigned n = c->hit_mem + c->hit_disk + c->miss;
+   if (n % 32 == 0)
+      say("cache: %u lookups: %u memory, %u disk, %u translated (%.0f ms translating, %.0f ms loading), %u bad, %u stored",
+          n, c->hit_mem, c->hit_disk, c->miss, c->ms_translate, c->ms_load, c->bad, c->stored);
+}
+
+/* the entry from memory, else from disk (and then kept in memory); NULL if neither has it */
+static bool
+tcache_lookup(struct tcache *c, const unsigned char key[20], const void **out_data, size_t *out_size,
+              bool *from_disk)
+{
+   pthread_mutex_lock(&c->lock);
    struct tcache_entry *e = tcache_find(c, key);
-   *from_disk = false;
-   if (e)
-      return e;
+   if (e) {
+      *out_data = e->data;
+      *out_size = e->size;
+      pthread_mutex_unlock(&c->lock);
+      *from_disk = false;
+      return true;
+   }
+   pthread_mutex_unlock(&c->lock);
+
    char path[128];
    tcache_path(key, path, sizeof path);
    int fd = open(path, O_RDONLY);
    if (fd < 0)
-      return NULL;
+      return false;
    struct stat st;
    void *data = NULL;
    if (!fstat(fd, &st) && st.st_size > 0 && st.st_size < (64 << 20) && (data = malloc(st.st_size)) &&
        read(fd, data, st.st_size) == st.st_size) {
       close(fd);
-      *from_disk = true;
-      return tcache_add(c, key, data, st.st_size);
+      pthread_mutex_lock(&c->lock);
+      struct tcache_entry *existing = tcache_find(c, key);
+      if (existing) {
+         *out_data = existing->data;
+         *out_size = existing->size;
+         pthread_mutex_unlock(&c->lock);
+         free(data);
+         *from_disk = false;
+      } else {
+         tcache_add(c, key, data, st.st_size);
+         *out_data = data;
+         *out_size = (size_t)st.st_size;
+         pthread_mutex_unlock(&c->lock);
+         *from_disk = true;
+      }
+      return true;
    }
    close(fd);
    free(data);
-   return NULL;
+   return false;
+}
+
+static void
+tcache_invalidate(struct tcache *c, const unsigned char key[20])
+{
+   pthread_mutex_lock(&c->lock);
+   struct tcache_entry *old = tcache_find(c, key);
+   if (old)
+      memset(old->key, 0, 20);   /* the bad one: never found again (buffer stays valid for readers) */
+   c->bad++;
+   pthread_mutex_unlock(&c->lock);
 }
 
 static void
@@ -918,9 +964,13 @@ tcache_store(struct tcache *c, const unsigned char key[20], const nir_shader *ni
       blob_finish(&b);
       return;
    }
-   if (!c->checked) {
-      /* the round trip, once a process: what comes back must serialize to the same bytes */
+   pthread_mutex_lock(&c->lock);
+   bool need_check = !c->checked;
+   if (need_check)
       c->checked = true;
+   pthread_mutex_unlock(&c->lock);
+   if (need_check) {
+      /* the round trip, once a process: what comes back must serialize to the same bytes */
       void *tmp = ralloc_context(NULL);
       struct air_shader_info back;
       nir_shader *again = tcache_read(tmp, b.data, b.size, opts, &back);
@@ -940,7 +990,9 @@ tcache_store(struct tcache *c, const unsigned char key[20], const nir_shader *ni
       blob_finish(&b2);
       ralloc_free(tmp);
       if (!same) {
+         pthread_mutex_lock(&c->lock);
          c->off = true;
+         pthread_mutex_unlock(&c->lock);
          blob_finish(&b);
          return;
       }
@@ -948,15 +1000,25 @@ tcache_store(struct tcache *c, const unsigned char key[20], const nir_shader *ni
    void *data;
    size_t size;
    blob_finish_get_buffer(&b, &data, &size);
-   tcache_add(c, key, data, size);
+   pthread_mutex_lock(&c->lock);
+   bool dup = tcache_find(c, key) != NULL;
+   if (!dup)
+      tcache_add(c, key, data, size);
+   pthread_mutex_unlock(&c->lock);
+   if (dup) {
+      free(data);
+      return;
+   }
    char path[128], tmp[160];
    tcache_path(key, path, sizeof path);
-   snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+   snprintf(tmp, sizeof tmp, "%s.%d.%lu.tmp", path, (int)getpid(), (unsigned long)(uintptr_t)pthread_self());
    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
    if (fd < 0) {
       /* a sandboxed process cannot write here: it keeps the entry in memory only */
+      pthread_mutex_lock(&c->lock);
       if (!c->write_said++)
          say("cache: cannot create %s: %s", tmp, strerror(errno));
+      pthread_mutex_unlock(&c->lock);
       return;
    }
    bool ok = write(fd, data, size) == (ssize_t)size;
@@ -965,21 +1027,16 @@ tcache_store(struct tcache *c, const unsigned char key[20], const nir_shader *ni
       fsync(fd);   /* the phone resets at its deadline: an entry should outlive the boot that made it */
    close(fd);
    if (!ok || rename(tmp, path)) {
+      pthread_mutex_lock(&c->lock);
       if (!c->write_said++)
          say("cache: cannot store %s: %s", path, strerror(errno));
+      pthread_mutex_unlock(&c->lock);
       unlink(tmp);
       return;
    }
+   pthread_mutex_lock(&c->lock);
    c->stored++;
-}
-
-static void
-tcache_report(struct tcache *c)
-{
-   unsigned n = c->hit_mem + c->hit_disk + c->miss;
-   if (n % 32 == 0)
-      say("cache: %u lookups: %u memory, %u disk, %u translated (%.0f ms translating, %.0f ms loading), %u bad, %u stored",
-          n, c->hit_mem, c->hit_disk, c->miss, c->ms_translate, c->ms_load, c->bad, c->stored);
+   pthread_mutex_unlock(&c->lock);
 }
 
 static nir_shader *
@@ -1006,18 +1063,28 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
    struct tcache *c = &dev->tcache;
    unsigned char key[20];
    nir_shader *nir = NULL;
-   if (!c->off) {
+   pthread_mutex_lock(&c->lock);
+   bool off = c->off;
+   pthread_mutex_unlock(&c->lock);
+   if (!off) {
       tcache_key(c, fn, want, fc, num_fc, key);
-      bool from_disk;
+      const void *cdata = NULL;
+      size_t csize = 0;
+      bool from_disk = false;
       double t0 = now_ms();
-      struct tcache_entry *e = tcache_lookup(c, key, &from_disk);
-      if (e && (nir = tcache_read(mem, e->data, e->size, dev->nir_opts[s], info))) {
-         c->ms_load += now_ms() - t0;
-         from_disk ? c->hit_disk++ : c->hit_mem++;
-         tcache_report(c);
-      } else if (e) {
-         c->bad++;   /* an entry that will not read: translate, and the store below replaces it */
-         say("cache: %s: an entry that does not read, translating", f->name);
+      if (tcache_lookup(c, key, &cdata, &csize, &from_disk)) {
+         if ((nir = tcache_read(mem, cdata, csize, dev->nir_opts[s], info))) {
+            double ms = now_ms() - t0;
+            pthread_mutex_lock(&c->lock);
+            c->ms_load += ms;
+            from_disk ? c->hit_disk++ : c->hit_mem++;
+            tcache_report_locked(c);
+            pthread_mutex_unlock(&c->lock);
+         } else {
+            /* an entry that will not read: translate, and the store below replaces it */
+            tcache_invalidate(c, key);
+            say("cache: %s: an entry that does not read, translating", f->name);
+         }
       }
    }
    if (!nir) {
@@ -1025,17 +1092,15 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
       nir = air_to_nir(mem, fn->bitcode, fn->bitcode_size, NULL, &opts, dev->nir_opts[s], info, &err);
       if (!nir)
          return fail("pipeline: %s: %s", f->name, err ? err : "translation failed");
-      if (!c->off) {
+      if (!off) {
          double ms = now_ms() - t0;
+         if (info->stage == want)
+            tcache_store(c, key, nir, info, dev->nir_opts[s]);
+         pthread_mutex_lock(&c->lock);
          c->ms_translate += ms;
          c->miss++;
-         if (info->stage == want) {
-            struct tcache_entry *old = tcache_find(c, key);
-            if (old)
-               memset(old->key, 0, 20);   /* the bad one: never found again */
-            tcache_store(c, key, nir, info, dev->nir_opts[s]);
-         }
-         tcache_report(c);
+         tcache_report_locked(c);
+         pthread_mutex_unlock(&c->lock);
       }
    }
    if (info->stage != want)
@@ -1153,7 +1218,7 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    for (unsigned i = 0; i < OP2MTL_MAX_BUFFERS; i++)
       p->vb_metal[i] = -1;
 
-   pthread_mutex_lock(&dev->lock);
+   bool locked = false;
    struct air_shader_info vinfo, finfo;
    nir_shader *vs = translate(dev, p->mem, &d->vertex, MESA_SHADER_VERTEX, &vinfo);
    nir_shader *fs = vs ? translate(dev, p->mem, &d->fragment, MESA_SHADER_FRAGMENT, &finfo) : NULL;
@@ -1236,10 +1301,6 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
       e->instance_divisor = l->step_function == 2 ? MAX2(l->step_rate, 1) : 0;
       num_ve = MAX2(num_ve, a->driver_location + 1);
    }
-   p->velems = dev->pipe->create_vertex_elements_state(dev->pipe, num_ve, ve);
-
-   note_resources(p, 0, &vinfo);
-   note_resources(p, 1, &finfo);
 
    struct pipe_blend_state bs = { .independent_blend_enable = 1 };
    for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++) {
@@ -1262,6 +1323,13 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
          bs.rt[i].alpha_dst_factor = blend_factor(c->dst_alpha);
       }
    }
+
+   /* Only Gallium CSO creation needs dev->lock; AIR translation, disk cache and NIR passes run unlocked. */
+   pthread_mutex_lock(&dev->lock);
+   locked = true;
+   p->velems = dev->pipe->create_vertex_elements_state(dev->pipe, num_ve, ve);
+   note_resources(p, 0, &vinfo);
+   note_resources(p, 1, &finfo);
    p->blend = dev->pipe->create_blend_state(dev->pipe, &bs);
 
    p->vs = dev->pipe->create_vs_state(dev->pipe, &(struct pipe_shader_state){
@@ -1269,6 +1337,7 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    p->fs = dev->pipe->create_fs_state(dev->pipe, &(struct pipe_shader_state){
       .type = PIPE_SHADER_IR_NIR, .ir.nir = fs });
    pthread_mutex_unlock(&dev->lock);
+   locked = false;
    if (!p->vs || !p->fs) {
       op2mtl_pipeline_free(p);
       return fail("pipeline: %s / %s: the driver refused the shaders", d->vertex.name, d->fragment.name);
@@ -1279,7 +1348,8 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    return p;
 
 bad:
-   pthread_mutex_unlock(&dev->lock);
+   if (locked)
+      pthread_mutex_unlock(&dev->lock);
    op2mtl_pipeline_free(p);
    return NULL;
 }

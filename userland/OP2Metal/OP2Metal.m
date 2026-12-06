@@ -2164,22 +2164,10 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 	}
 	if (!any)
 		return enc;
-	/* 2026-11-17: never wait forever. One global op2mtl context means one pass at a time; WebKit's
-	 * WebContent started a pass on one thread and, mid-pass, dispatch_sync'ed to a queue that wanted
-	 * its own pass: deadlock, white page. After 100 ms this pass is dropped instead (draws skipped). */
-	{
-		int tries = 0;
-		while (pthread_mutex_trylock(&gPassLock) != 0) {
-			if (++tries > 100) {
-				static unsigned sSkipLogged;
-				if (sSkipLogged++ < 5)
-					op2_log(@"G pass skipped: another thread held the GPU pass lock for 100 ms");
-				gStat.skipped++;
-				return enc;
-			}
-			usleep(1000);
-		}
-	}
+	/* com.apple.WebKit.WebContent stays on CPU stubs (shownToThisProcess), so non-WebContent
+	 * callers can block cleanly for gPassLock instead of dropping partial-damage compositor passes
+	 * and leaving swap surfaces mismatched across MTLLoadActionLoad updates. */
+	pthread_mutex_lock(&gPassLock);
 	busyBegin("a render pass");   /* until endEncoding */
 	if (!M.pass_begin(gMtl, att)) {
 		busyEnd();
@@ -2637,9 +2625,10 @@ gpuCommit(void)
 		gFrameTrace = 2;
 		op2_trace("F end: 300 draws by commit %u, %u skipped", gStat.commits, gStat.skipped);
 	}
-	if (done && msSince(sFirstCommitAt) > 45000)
-		captureMaybe(gStat.commits);
+	unsigned capCommit = gStat.commits;
 	pthread_mutex_unlock(&gPassLock);
+	if (done && msSince(sFirstCommitAt) > 45000)
+		captureMaybe(capCommit);
 }
 
 /*

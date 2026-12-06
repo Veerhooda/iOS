@@ -1,0 +1,410 @@
+diff --git a/iokit/Kernel/arm/OP2Framebuffer.cpp b/iokit/Kernel/arm/OP2Framebuffer.cpp
+index 2cc3fe7..0e111f0 100644
+--- a/iokit/Kernel/arm/OP2Framebuffer.cpp
++++ b/iokit/Kernel/arm/OP2Framebuffer.cpp
+@@ -103,8 +103,31 @@ static uint8_t op2_fb_last_rec[0x278];    /* last swap record, for deadline dump
+ static uint32_t op2_fb_last_nz = 0;       /* its sampled content */
+ static uint64_t op2_fb_last_pc = 0;
+ 
++/* PP0_DONE is sticky until acknowledged. Once observed, keep the current
++ * source owned by the display until the command transfer actually retires. */
++static volatile uint32_t *op2_fb_mdp;
++static const uint32_t op2_fb_pp_done = 1u << 8;
++static bool op2_fb_done_seen;
++static uint64_t op2_fb_busy_checks;
++
++static bool
++op2_fb_transfer_busy(void)
++{
++	if (!op2_fb_mdp || !op2_fb_last_kick)
++		return false;
++	if (op2_fb_mdp[0x14 / 4] & op2_fb_pp_done) {
++		if (!op2_fb_done_seen)
++			IOLog("OP2 FB: PP0 transfer completion observed\n");
++		op2_fb_done_seen = true;
++		return false;
++	}
++	if (op2_fb_done_seen)
++		++op2_fb_busy_checks;
++	return op2_fb_done_seen;
++}
++
+ static void
+-op2_fb_kick_panel(volatile uint32_t *ctl)
++op2_fb_kick_panel(volatile uint32_t *ctl, uint32_t pipeBit)
+ {
+ 	if (ctl == NULL) {
+ 		return;
+@@ -128,7 +151,10 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
+ 	op2_fb_kick_count++;
+ 
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	ctl[0x18 / 4] = 0x00020041;              /* CTL0_FLUSH: VIG0 (bit 0) | LM0 (bit 6) | CTL (bit 17) */
++	if (op2_fb_mdp)
++		op2_fb_mdp[0x18 / 4] = op2_fb_pp_done;
++	__asm__ volatile("dsb sy" ::: "memory");
++	ctl[0x18 / 4] = (1u << 17) | (1u << 6) | pipeBit; /* CTL0, LM0 and the selected source pipe */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	ctl[0x1c / 4] = 1;                       /* CTL0_START: kick DSI command-mode transfer */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -266,9 +292,8 @@ public:
+ 	/* 2026-11-17 flash fix: copy at swap time, flip+kick when the DSI
+ 	 * spacing allows. fEarlyCopy is set by presentPending for one present()
+ 	 * call; that call either copies into the back buffer and leaves the
+-	 * flip pending (fFlipPending) or refuses (fEarlyRejected). */
++	 * flip pending (fFlipPending) for a later kick. */
+ 	bool                fEarlyCopy;
+-	bool                fEarlyRejected;
+ 	bool                fFlipPending;
+ 	uint32_t            fFlipIdx;
+ 	uintptr_t           fFlipPixels;
+@@ -314,7 +339,7 @@ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ void
+ AppleCLCD::drawProgressBar(uint32_t percent)
+ {
+-	if (fPixels == 0) return;
++	if (fPixels == 0 || op2_fb_transfer_busy()) return;
+ 	uint8_t *fb = (uint8_t *)fPixels;
+ 
+ 	int32_t bar_w = 440;
+@@ -356,15 +381,15 @@ AppleCLCD::drawProgressBar(uint32_t percent)
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	op2_fb_kick_panel(fMdpCtl);
++	op2_fb_kick_panel(fMdpCtl, fPipeFlushBit);
+ }
+ 
+ extern "C" void
+ op2_fb_kick_panel_external(void)
+ {
+-	if (op2_fb_instance != NULL && op2_fb_instance->fMdpCtl != NULL) {
++	if (op2_fb_instance != NULL && op2_fb_instance->fMdpCtl != NULL && !op2_fb_transfer_busy()) {
+ 		__asm__ volatile("dsb sy" ::: "memory");
+-		op2_fb_kick_panel(op2_fb_instance->fMdpCtl);
++		op2_fb_kick_panel(op2_fb_instance->fMdpCtl, op2_fb_instance->fPipeFlushBit);
+ 	}
+ }
+ 
+@@ -638,6 +663,7 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 
+ 	volatile uint32_t *mmcc = (volatile uint32_t *)ml_io_map(0xfd8c0000, 0x6000);
++	op2_fb_mdp              = (volatile uint32_t *)ml_io_map(0xfd901000, 0x1000);
+ 	fMdpCtl                 = (volatile uint32_t *)ml_io_map(0xfd902000, 0x1000);
+ 	volatile uint32_t *vig0 = (volatile uint32_t *)ml_io_map(0xfd905000, 0x1000);
+ 	volatile uint32_t *rgb0 = (volatile uint32_t *)ml_io_map(0xfd915000, 0x1000);
+@@ -680,6 +706,50 @@ AppleCLCD::start(IOService *provider)
+ 		    fDsi0[0x00 / 4], fDsi0[0x04 / 4], fDsi0[0x3c / 4], fDsi0[0x80 / 4], fDsi0[0x84 / 4]);
+ 	}
+ 
++	/* JD35695 command panel: match the PP0 settings measured in the vendor
++	 * driver. Qualify the external TE signal before relying on it. With
++	 * no TE input the counter runs up to 0xfff0 instead of resetting at
++	 * each panel refresh. Restore the inherited state if pulses are absent. */
++	uint32_t te = 1;
++	PE_parse_boot_argn("op2fb_te", &te, sizeof(te));
++	volatile uint32_t *tlmm = te ? (volatile uint32_t *)ml_io_map(0xfd511000, 0x1000) : NULL;
++	if (te && tlmm && mmcc && fMdpPP && fDsi0 && fWidth == 1080 && fHeight == 1920 &&
++	    fMdpPP[0] == 0) {
++		/* The OnePlus 2 device tree routes the panel TE pin to GPIO10, function 1. */
++		uint32_t oldPin = tlmm[0xa0 / 4];
++		tlmm[0xa0 / 4] = (oldPin & ~0x23cu) | (1u << 2);
++		uint32_t oldClock = mmcc[0x2328 / 4], oldTrigger = fDsi0[0x84 / 4];
++		const unsigned regs[] = {1, 2, 3, 4, 6, 7, 8};
++		const uint32_t config[] = {0x1800a5, 0xfff0, 1925, 1920, 0x40004, 1920, 1921};
++		uint32_t saved[7];
++		mmcc[0x2328 / 4] = oldClock | 1;
++		fDsi0[0x84 / 4] = oldTrigger | (1u << 31);
++		for (unsigned i = 0; i < 7; ++i) {
++			saved[i] = fMdpPP[regs[i]];
++			fMdpPP[regs[i]] = config[i];
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++		fMdpPP[0] = 1;
++		unsigned pulses = 0;
++		uint32_t prev = fMdpPP[5] & 0xffff;
++		for (unsigned i = 0; i < 50 && pulses < 2; ++i) {
++			IODelay(1000);
++			uint32_t line = fMdpPP[5] & 0xffff;
++			if (line < prev && line >= 1920 && line < 2100)
++				++pulses;
++			prev = line;
++		}
++		if (pulses < 2) {
++			fMdpPP[0] = 0;
++			for (unsigned i = 0; i < 7; ++i)
++				fMdpPP[regs[i]] = saved[i];
++			fDsi0[0x84 / 4] = oldTrigger;
++			mmcc[0x2328 / 4] = oldClock;
++			tlmm[0xa0 / 4] = oldPin;
++		}
++		IOLog("OP2 FB: panel TE pulses=%u enabled=%u line=%u\n", pulses, fMdpPP[0], prev);
++	}
++
+ 	fActivePipe = NULL;
+ 	fPipeFlushBit = 0;
+ 	fPipeHasScaler = false;
+@@ -696,7 +766,7 @@ AppleCLCD::start(IOService *provider)
+ 		pipeName = "VIG0";
+ 	} else if (dma0 != NULL && dma0[0x14 / 4] != 0) {
+ 		fActivePipe = dma0;
+-		fPipeFlushBit = 1u << 6; /* DMA0 bit 6 */
++		fPipeFlushBit = 1u << 11; /* DMA0 SSPP index 6, flush bit 11 */
+ 		pipeName = "DMA0";
+ 	}
+ 
+@@ -820,7 +890,7 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 
+ 	/* Kick command-mode panel to replace the LK splash logo with iOS boot screen */
+-	op2_fb_kick_panel(fMdpCtl);
++	op2_fb_kick_panel(fMdpCtl, fPipeFlushBit);
+ 	delay(20000); /* 20 ms to allow initial frame transfer to finish cleanly */
+ 	IOLog("OP2 FB: initial panel kickoff complete (kicks=%llu)\n", op2_fb_kick_count);
+ 
+@@ -842,7 +912,6 @@ AppleCLCD::start(IOService *provider)
+ 	fFrontBuf = 0;
+ 	fDoubleBuffer = false;
+ 	fEarlyCopy = false;
+-	fEarlyRejected = false;
+ 	fFlipPending = false;
+ 	{
+ 		uint32_t db = 1;   /* 2026-11-17: back on. Only panel-sized surfaces use the carveout now (OP2Surface), so slot 1 is free; single-buffered copies write the buffer the DSI is reading (flashes). op2fb_double=0 turns it off. */
+@@ -953,6 +1022,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    op2_fb_last_shown, tl_nz);
+ 	}
+ 
++	if (count == 120 || count % 1800 == 0)
++		IOLog("OP2 FB sync: TE=%u PPdone=%u busy=%llu kicks=%llu presents=%llu\n",
++		    fb->fMdpPP ? fb->fMdpPP[0] : 0, op2_fb_done_seen, op2_fb_busy_checks,
++		    op2_fb_kick_count, op2_fb_present_count);
++
+ 	/* Animate authentic Apple boot progress bar smoothly until real userland UI takes over */
+ 	if (!fb->fUserlandTookOver && fb->fPixels != 0) {
+ 		/* MSM8994 counter runs at 19.2 MHz (19200 ticks per ms) */
+@@ -983,7 +1057,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(OP2_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = (fb->fDirty || fb->fFlipPending) && (count % fb->fFlushTicks) == 0;
+ 	IOLockUnlock(fb->fLock);
+ 	sender->setTimeoutUS(OP2_FB_VSYNC_US);
+ 	if (flush) {
+@@ -1014,8 +1088,10 @@ AppleCLCD::presentPending(void)
+ {
+ 	uint64_t now = mach_absolute_time();
+ 	bool early = false;
+-	if (op2_fb_last_kick != 0 && (now - op2_fb_last_kick) < OP2_FB_MIN_KICK_TICKS) {
+-		uint64_t wait_ticks = OP2_FB_MIN_KICK_TICKS - (now - op2_fb_last_kick);
++	uint64_t elapsed = now - op2_fb_last_kick;
++	if (op2_fb_transfer_busy() || (op2_fb_last_kick && elapsed < OP2_FB_MIN_KICK_TICKS)) {
++		uint64_t wait_ticks = elapsed < OP2_FB_MIN_KICK_TICKS ?
++		    OP2_FB_MIN_KICK_TICKS - elapsed : 19200; /* poll again in 1 ms */
+ 		op2_fb_perf_deferred++;
+ 		if (fPresentNow != NULL) {
+ 			fPresentNow->setTimeoutUS((uint32_t)(wait_ticks * 10 / 192) + 50);
+@@ -1037,7 +1113,6 @@ AppleCLCD::presentPending(void)
+ 		}
+ 		/* A newer frame is waiting: it overwrites the back buffer and is
+ 		 * kicked straight away below. */
+-		fFlipPending = false;
+ 	}
+ 
+ 	uint8_t *rec = NULL;
+@@ -1058,21 +1133,9 @@ AppleCLCD::presentPending(void)
+ 	memcpy(&swapID, rec + 0x40, 4);
+ 	uint64_t t0 = mach_absolute_time();
+ 	fEarlyCopy = early;
+-	fEarlyRejected = false;
+ 	present(rec);
+ 	fEarlyCopy = false;
+ 	uint64_t us = ((mach_absolute_time() - t0) * 10) / 192;
+-	if (early && fEarlyRejected) {
+-		/* Not a back-buffer frame: put it back for the timer to present. */
+-		IOLockLock(fLock);
+-		if (!fDirty) {
+-			memcpy(fPending, rec, OP2_FB_SWAP_REC_SIZE);
+-			fDirty = true;
+-		}
+-		IOLockUnlock(fLock);
+-		IOFreeData(rec, OP2_FB_SWAP_REC_SIZE);
+-		return;
+-	}
+ 	if (early) {
+ 		op2_fb_perf_early++;
+ 	}
+@@ -1469,6 +1532,49 @@ AppleCLCD::present(const uint8_t *rec)
+ 		return;
+ 	}
+ 
++	/*
++	 * 2026-11-17 flash hunt: a fingerprint of every frame handed to us (64 pixels on an 8x8 grid). An A,B,A
++	 * pattern (this frame equals the one two back but not the last one) is a flash in what CoreAnimation sends,
++	 * before this driver touches it. Counted per 600 presents; the first ones logged with their surfaces.
++	 */
++	{
++		static uint64_t sFp[2];
++		static uint32_t sFpSurf[2];
++		static uint32_t sAba, sAbaTotal, sFpN;
++		uint64_t fp = 0;
++		uintptr_t base = s->kernelAddress();
++		if (base != 0 && s->memory != NULL && s->width >= 8 && s->height >= 8 &&
++		    s->offset + (uint64_t)s->bytesPerRow * s->height <= s->memory->getLength()) {
++			for (uint32_t gy = 0; gy < 8; gy++) {
++				uint64_t y = ((uint64_t)gy * 2 + 1) * s->height / 16;
++				const uint32_t *row = (const uint32_t *)(base + s->offset + y * s->bytesPerRow);
++				for (uint32_t gx = 0; gx < 8; gx++) {
++					const uint32_t *px = &row[((uint64_t)gx * 2 + 1) * s->width / 16];
++					if (op2_gpu_renders())
++						op2_civac((vm_offset_t)px, 4);   /* the GPU wrote it: read memory, not a stale line */
++					fp = fp * 1099511628211ULL + *px;
++				}
++			}
++			if (sFpN >= 2 && fp == sFp[0] && fp != sFp[1]) {
++				sAba++;
++				sAbaTotal++;
++				if (sAbaTotal <= 20 || (sAbaTotal % 100) == 0) {
++					IOLog("OP2 FB ABA #%u: present #%llu surf %u == 2 back (surf %u), last was surf %u\n",
++					    sAbaTotal, pc, s->id, sFpSurf[0], sFpSurf[1]);
++				}
++			}
++			sFp[0] = sFp[1];
++			sFpSurf[0] = sFpSurf[1];
++			sFp[1] = fp;
++			sFpSurf[1] = s->id;
++			sFpN++;
++			if ((sFpN % 600) == 0) {
++				IOLog("OP2 FB ABA: %u in the last 600 presents (%u total)\n", sAba, sAbaTotal);
++				sAba = 0;
++			}
++		}
++	}
++
+ 	if (target_id != sLastPresentedID) {
+ 		/* The render server double-buffers, so this flips every frame:
+ 		 * log only the first few (IOLog per frame cost real CPU). */
+@@ -1602,25 +1708,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	op2_fb_last_direct_phys = direct_phys;
+ 
+-	bool directOK = direct_phys >= OP2_CARVEOUT_BASE &&
++	bool directOK = !fDoubleBuffer && direct_phys >= OP2_CARVEOUT_BASE &&
+ 	    (direct_phys + s->offset + (uint64_t)s->bytesPerRow * s->height) <= (OP2_CARVEOUT_BASE + OP2_CARVEOUT_SIZE) &&
+ 	    segLen >= (uint64_t)s->bytesPerRow * s->height &&
+ 	    s->width == fWidth && s->height == fHeight && fActivePipe != NULL;
+-	if (fEarlyCopy) {
+-		/* Early copy is only safe into the back buffer: full frames with
+-		 * double buffering, never direct scanout (the panel would read the
+-		 * client's buffer) or partial updates (they write the front buffer).
+-		 * The hardware scaler is skipped here; such frames take the CPU copy. */
+-		bool ff = (s->width == 1242 && s->height == 2208) ||
+-		    (s->width >= fWidth && s->height >= fHeight);
+-		if (directOK || !fDoubleBuffer || !ff) {
+-			fEarlyRejected = true;
+-			if (s != fSurface) {
+-				s->release();
+-			}
+-			return;
+-		}
+-	}
+ 
+ 	if (directOK) {
+ 		/*
+@@ -1642,20 +1733,24 @@ AppleCLCD::present(const uint8_t *rec)
+ 				    shown_id, direct_phys, s->width, s->height, s->bytesPerRow, sDirectScanoutLogged);
+ 			}
+ 		}
+-	} else if (!fEarlyCopy && op2_fb_try_hwscale(this, s, direct_phys, segLen)) {
++	} else if (!fDoubleBuffer && op2_fb_try_hwscale(this, s, direct_phys, segLen)) {
+ 		/* VIG0 scales the surface straight to the panel: no CPU copy,
+ 		 * no back-buffer flip. Shared tail below releases, barriers, kicks. */
+ 	} else {
+ 		/*
+ 		 * Copy / downsample path. Full-screen frames go to the back
+ 		 * buffer (the one the panel is not reading) and are flipped in
+-		 * after the copy; partial frames update the front buffer as before.
++		 * after the copy. Partial updates inherit the most recent frame.
+ 		 */
+ 		bool fullFrame = (s->width == 1242 && s->height == 2208) ||
+ 		    (s->width >= fWidth && s->height >= fHeight);
+-		uint32_t dstIdx = (fDoubleBuffer && fullFrame) ? (fFrontBuf ^ 1) : fFrontBuf;
++		uint32_t dstIdx = fDoubleBuffer ? (fFrontBuf ^ 1) : fFrontBuf;
+ 		uintptr_t dstPixels = fBufPixels[dstIdx] != 0 ? fBufPixels[dstIdx] : fPixels;
+ 		uint64_t dstPhys = fBufPhys[dstIdx] != 0 ? fBufPhys[dstIdx] : fPhys;
++		/* Set only when this frame was really written into dstIdx. Flipping to
++		 * a back buffer that was not written shows whatever it held last --
++		 * minutes-old frames (the home screen flashing over Safari). */
++		bool copied = false;
+ 
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+@@ -1724,6 +1819,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 							/* sp[22] is skipped */
+ 						}
+ 					}
++					copied = true;
+ 					uint64_t dt = mach_absolute_time() - t0;
+ 					uint32_t us = (uint32_t)((dt * 10) / 192);
+ 					static uint32_t sDownsampleLogged = 0;
+@@ -1738,12 +1834,16 @@ AppleCLCD::present(const uint8_t *rec)
+ 				if (h > (int32_t)fHeight) h = (int32_t)fHeight;
+ 				uint64_t last = (uint64_t)s->offset + (uint64_t)(h - 1) * s->bytesPerRow + (uint64_t)w * 4;
+ 				if (w > 0 && h > 0 && s->memory != NULL && last <= s->memory->getLength()) {
++					if (fDoubleBuffer && !fullFrame && !fFlipPending) {
++						memcpy((void *)dstPixels, (const void *)fPixels, (size_t)fHeight * fRowBytes);
++					}
+ 					uint32_t line_bytes = (uint32_t)w * 4;
+ 					for (int32_t y = 0; y < h; y++) {
+ 						const void *src_line = (const void *)(src + s->offset + (uint64_t)y * s->bytesPerRow);
+ 						void *dst_line = (void *)(dstPixels + (uint64_t)y * fRowBytes);
+ 						memcpy(dst_line, src_line, line_bytes);
+ 					}
++					copied = true;
+ 				}
+ 			}
+ 		}
+@@ -1752,7 +1852,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 		 * FLUSH in op2_fb_kick_panel latches SRC0 before START. In early-copy
+ 		 * mode the flip and kick wait for flipAndKick(). */
+ 		__asm__ volatile("dsb sy" ::: "memory");
+-		if (fEarlyCopy) {
++		if (!copied) {
++			static uint32_t sNoCopyLogged = 0;
++			if (++sNoCopyLogged <= 5 || (sNoCopyLogged % 60) == 0) {
++				IOLog("OP2 FB: frame not copied (surf %ux%u bpe %u src %d) - no flip (#%u)\n",
++				    s->width, s->height, bpe, src != 0, sNoCopyLogged);
++			}
++		} else if (fEarlyCopy) {
+ 			fFlipPending = true;
+ 			fFlipIdx = dstIdx;
+ 			fFlipPixels = dstPixels;
+@@ -1771,7 +1877,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 				fActivePipe[0x204 / 4] = 0;
+ 			}
+ 		}
+-		if (!fEarlyCopy) {
++		if (copied && !fEarlyCopy) {
++			fFlipPending = false;
+ 			op2_fb_direct_cur = 0;
+ 			fFrontBuf = dstIdx;
+ 			fPixels = dstPixels;
+@@ -1790,7 +1897,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 
+ 	/* Kick command-mode panel to send newly swapped frame to display GRAM */
+ 	if (!fEarlyCopy) {
+-		op2_fb_kick_panel(fMdpCtl);
++		op2_fb_kick_panel(fMdpCtl, fPipeFlushBit);
+ 	}
+ }
+ 
+@@ -1822,7 +1929,7 @@ AppleCLCD::flipAndKick(void)
+ 	fFrontBuf = fFlipIdx;
+ 	fPixels = fFlipPixels;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	op2_fb_kick_panel(fMdpCtl);
++	op2_fb_kick_panel(fMdpCtl, fPipeFlushBit);
+ }
+ 
+ /*

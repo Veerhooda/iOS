@@ -141,6 +141,7 @@ XNU truncates the command line at 255 bytes; the script refuses at 250.
    `/usr/local/bin/op2net example.com` → `http HTTP/1.1 200 OK`; `scutil --nwi` shows `ue0` reachable.
    If `scutil` shows no `Plugin:`/`Setup:` keys at all, configd's plugins are stuck: the kernel must publish
    `IOPlatformUUID` (`OP2: IOPlatformUUID` in the boot log).
+   *Note:* if `en0` is an IPv6-only + CLAT46 connection (`ifconfig en0` shows `clat46` and `192.0.0.x`), `pfctl`'s IPv4 `nat on en0` cannot NAT forwarded `en9` packets into NAT64; use a native IPv4 upstream interface for external NAT (on-link `ue0` ↔ `192.168.7.1` still works).
 
 ## 7. Troubleshooting
 
@@ -153,10 +154,14 @@ XNU truncates the command line at 255 bytes; the script refuses at 250.
 - **`setup` lines stop at 40**: intentional cap; the periodic lines carry on.
 - **Phone hot**: space rounds out (see `CLAUDE.md` heat rule); Low Power Mode helps.
 
-## 8. Current state (2026-11-17)
+## 8. Current state (2026-12-06)
 
-Boots to the Lock Screen and Home Screen, unlocks, touch and Home work, the UI is composited on the Adreno
-(`metal=3`). ~8 ms per present, SwapWait timeouts 0, ~1 % kernel CPU when idle, ~61 °C at 768 MHz.
-Serial shell + SSH over USB work. Open: brief partial frames while scrolling (being re-checked with double
-buffering back on), internet over USB works through the Mac's NAT (Wi-Fi has no driver yet), no RTC, the crash loops listed in
-`CLAUDE.md`. Next work: `docs/NEXT-PLAN.md`.
+Boots to the Lock Screen and Home Screen, unlocks, touch and Home work, and UI/apps composite on the Adreno
+(`metal=3`) with TE-synced double-buffered scanout (`TE=1 PPdone=1`, `OP2_FB_TE_KICK_TICKS = 291840`, 100 ms PP0
+timeout recovery, `op2_fb_kick_lock` serialization, `OP2Surface` `civac` on GPU unlock, and scattered-IOSurface
+IOMMU remapping in `OP2GPU`). Blocking `gPassLock`, unlocking `captureMaybe`, moving `op2mtl` `tcache` locking
+outside `dev->lock`, and mapping `MTLPixelFormat` `40`/`43` eliminated the 618-frame pass-skip flashing storm
+(`0 failed, 0 skipped` across `171,755` draws / `10,045` presents in a 19-minute run, `~8.1–8.5 ms`/present,
+SwapWait timeouts `0`, `~68 °C` at `767 MHz`). Serial shell, SSH, and `ue0` ↔ Mac CDC-ECM work (internet over
+USB works through a Mac NAT with native IPv4 upstream; Wi-Fi has no driver yet), no RTC, and the background crash
+loops remain (`CLAUDE.md`). Next work: `docs/NEXT-PLAN.md`.

@@ -187,3 +187,26 @@ userland/OP2Metal/OP2Metal.m (crash reports, NSSet guard, texture layout off, la
 kernel-backup/round6-gpu/fable-30 .. fable-43 and fable-final (the latest copy of every kernel file changed this
 session: OP2GPU, OP2Surface, OP2I2C, OP2Digitizer, op2_emmc.c). On the phone: op2mtl fable-7, OP2Metal fable-14,
 original MobileGestalt plist and BaseBoard bytes (gestures reverted), original tzinit.
+
+## December 2026 HakiOS comparison
+
+The HakiOS common branch reports a Darwin 27.2 home screen on Snapdragon 780G with software rendering. The OnePlus 2 currently exercises GPU composition on iOS 12. The relevant comparison is a workload on each phone with the renderer and hardware recorded. [HakiOS kernel status at e72c3ed](https://github.com/oosexgang/hakios-xnu-kernel/tree/e72c3edd61e1fde30a1588fabdfb6c00b97b861e)
+
+1. Repeat fast scrolling with a fixed pattern and an external high-frame-rate camera. Compare the same workload with the default TE configuration and with `op2fb_te=0`. Save the panel recording alongside a framebuffer capture to distinguish scanout tearing from an incomplete source frame. The first hardware run and the reproducible kernel patch are in [the display test notes](../kernel-backup/display-te/README.md).
+2. Trace OrangeTree’s first failed pipeline descriptor, vertex and fragment names and error on the phone. Three HakiOS AIR fixtures compiled for A430 on the Mac (`tri_color_vs`, `tri_tex_fs`, `tri_ctex_fs`). The host compiler also accepted 17 of 19 functions in the iOS 12 SpriteKit metallib. Both point-sprite fragment functions hit the raw host compiler’s `load_point_coord` assertion. The phone already lowers that intrinsic in `userland/op2mtl/op2mtl.c`, so reproduce the failure through the actual shim before changing shader code. [HakiOS shader fixtures](https://github.com/oosexgang/hakios-metal/tree/d36f329e2684a1968b7c1a0ceee1661472cb707a/tools/kernels)
+3. Track native connectivity and audible playback on separate hardware milestones. HakiOS documents WCN6750 Wi-Fi and AW88261 amplifiers. The OnePlus 2 uses QCA6174 over PCIe and the WCD9330 audio codec. Compare the Darwin interfaces and test cases, then validate the local hardware path independently. [HakiOS driver inventory](https://github.com/oosexgang/hakios-xnu-kernel/blob/e72c3edd61e1fde30a1588fabdfb6c00b97b861e/Documentation/drivers.md)
+
+The applegpu project documents Apple G13 machine instructions and includes an assembler, disassembler and emulator. It is a reference for investigating Apple binaries of that generation. The OnePlus 2 shader path consumes Metal AIR and targets Adreno 430 through Mesa ir3. [applegpu](https://github.com/dougallj/applegpu)
+
+### Display TE, Cache Sync & Metal Pass Stability (2026-12-06)
+
+- **Kernel (`Veerhooda/xnu` `msm8994`)**:
+  - `OP2Framebuffer.cpp`: GPIO10 TE sync (`TE=1 PPdone=1`, `op2fb_te=0` fallback), `100 ms` `PP0` completion timeout recovery (`to=`), `op2_fb_kick_lock` serialization across `presentPending`/`kOP2Show`, `PP_AUTOREFRESH_CONFIG` offset fix (`0x30`) and forced off when `TE=1`, `nextVsyncDelayUS()` TE phase lock with `291840`-tick (`15.2 ms`) kick window, `op2_fb_civac_surface()` before surface sampling/ABA fingerprints, and fallback `flipAndKick()` on aborted early-copy paths.
+  - `OP2Surface.cpp`: `op2_civac` on writable `IOSurfaceRootUserClient::trapUnlock` when `op2_gpu_renders()`.
+  - `OP2GPU.cpp` / `OP2GPU.h`: `mapScattered()` / `unmapScattered()` in `0xE0000000`–`0xF8000000` for non-pool scattered IOSurfaces (`OP2 GPU REMAP`).
+- **Metal & Mesa shim (`userland/OP2Metal/OP2Metal.m`, `userland/op2mtl/op2mtl.c`)**:
+  - Replaced the `100 ms` `gPassLock` trylock abort in `commandBufferRenderEncoder` with blocking `pthread_mutex_lock(&gPassLock)` (`WebContent` already runs on CPU) and unlocked `gPassLock` before `captureMaybe()` in `gpuCommit`, stopping the `G pass skipped` 618-frame A/B/A flashing storm across incremental `MTLLoadActionLoad` updates.
+  - Added thread-safe `tcache.lock` in `op2mtl.c` and scoped `dev->lock` in `op2mtl_pipeline_new` to Gallium CSO creation only (AIR translation, disk `tcache` I/O/`fsync`, and NIR passes run unlocked); mapped `MTLPixelFormat 40` (`B5G6R5_UNORM`) and `43` (`B5G5R5A1_UNORM`).
+- **Verification**:
+  - Short interactive run (`logs/daily-20261206-131959.log`): `0` `OP2 FB ABA`, `0` `G pass skipped`, `0` `FAILED` pipelines, `OP2 FB sync: TE=1 PPdone=1 busy=49 to=0 kicks=343 presents=244`.
+  - 19-minute run with USB CDC-ECM active (`logs/daily-20261206-164141.log`): `10,045` presents (`~8.1–8.5 ms` avg, `SwapWait timeouts=0`, `TE=1 PPdone=1 to=0`), `9,900` GPU commits / `171,755` draws (`0 failed, 0 skipped`), `8` total ABA events (`0` storms), `OP2 USB` `rx 126 tx 396`, and on-link HTTP check `/usr/local/bin/op2net 192.168.7.1 18082` -> `http HTTP/1.1 200 OK` (`en0` on the Mac was IPv6-only CLAT46 `192.0.0.2`, so external `nat on en0` requires a native IPv4 upstream interface).

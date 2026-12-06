@@ -1,0 +1,9 @@
+# OnePlus 2 display test, 6 December 2026
+
+The patch reproduces the framebuffer driver tested on the ONE A2003 from kernel commit `d866974`. It includes the working tree’s earlier GPU cache maintenance and frame fingerprint tracing. Apply it inside the separate XNU repository with `git apply ../../kernel-backup/display-te/OP2Framebuffer.patch` from a checkout of that commit.
+
+Recovery identified a JD35695 command-mode panel. With the display awake, PP0 offsets 0x00 through 0x0c read 1, 0x1800a5, 0xfff0 and 0x785. DSI0 trigger control read 0x80000004. Previous XNU logs showed zero in the PP0 enable and sync-height registers. The driver configures the panel’s TE input on GPIO10 and checks for two external sync pulses before keeping the new settings. The boot argument `op2fb_te=0` retains the inherited tear-check configuration for comparison.
+
+In double-buffer mode full and partial updates go into driver-owned scanout memory. A partial update inherits the pending frame if one exists, or copies the displayed frame first. Panel-sized client surfaces also take this path so SwapWait can release a client surface after the copy. Once the driver observes PP0 transfer completion, it checks the completion bit before a subsequent flip. The legacy direct-scanout and hardware-scaler paths require `op2fb_double=0`.
+
+Two RAM boots returned to recovery. In the final 155-second boot, `TE=1 PPdone=1` persisted after SpringBoard took over. The busy counter reached 46, meaning the driver saw 46 checks while the previous transfer was still active. The driver counted 40 presentations and 142 panel kicks including startup. A 1080×1920 framebuffer capture showed the Settings screen. The test captured no optical recording of scrolling. The earlier boot also logged dark bottom-half samples in incoming surfaces. Those samples can occur in legitimate content and do not establish a rendering fault.
